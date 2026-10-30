@@ -3,7 +3,8 @@ import os
 from django.core.files.base import ContentFile
 from django.db import models
 
-from cryptpix import process_and_split_image, distort_image
+from cryptpix import distort_image
+from cryptpix.core import split_geometry, split_layers
 
 
 class CryptPixModelMixin(models.Model):
@@ -42,38 +43,51 @@ class CryptPixModelMixin(models.Model):
         field.name = path
         return path
 
-    def save(self, *args, **kwargs):
-        # Save first to ensure PK exists (upload_to may depend on instance state)
-        if self.pk is None:
-            super().save(*args, **kwargs)
+    # When True, save() only stores the row and source file; the derivatives
+    # (layers, distortion, split) are NOT generated.  Call
+    # generate_cryptpix_derivatives() later, e.g. from a background worker, to
+    # produce them.  Override as a plain attribute or a property on the model.
+    cryptpix_defer = False
 
+    def generate_cryptpix_derivatives(self) -> bool:
+        """Generate and store the protected derivatives for the source image.
+
+        Idempotent: does nothing (returns False) when the source image is
+        missing or the derivatives already exist.  Returns True after it has
+        generated and saved them.  Memory use is bounded by the helpers in
+        ``cryptpix.core`` (banded processing, one split layer at a time).
+        """
         base_field = getattr(self, self.cryptpix_source_field, None)
 
         # Only generate derivatives once (no regeneration/toggle changes supported)
-        if base_field and hasattr(base_field, "path") and not self.image_layer_1:
-            base_filename = os.path.splitext(os.path.basename(base_field.name))[0]
+        if not (base_field and hasattr(base_field, "path") and not self.image_layer_1):
+            return False
 
-            hue_rotation = None
+        base_filename = os.path.splitext(os.path.basename(base_field.name))[0]
 
-            # Start from the source image on disk
-            if self.use_distortion:
-                working_image, hue_rotation = distort_image(base_field.path)
-            else:
-                # If we are not distorting, we still need a PIL image object for split/non-split saves.
-                # Reuse distort_image's loader pattern by calling PIL directly here.
-                from PIL import Image  # local import to keep import surface small
+        hue_rotation = None
 
-                working_image = Image.open(base_field.path).convert("RGBA")
+        # Start from the source image on disk
+        if self.use_distortion:
+            working_image, hue_rotation = distort_image(base_field.path)
+        else:
+            # If we are not distorting, we still need a PIL image object for split/non-split saves.
+            from PIL import Image  # local import to keep import surface small
 
+            with Image.open(base_field.path) as source:
+                working_image = source.convert("RGBA")
+
+        try:
             if self.use_split:
-                # Split mode: always produces two layers
-                _, layer1_io, layer2_io, tile_size, width, height = process_and_split_image(working_image)
+                # Split mode: always produces two layers, built and stored one at a time
+                tile_size, width, height = split_geometry(working_image)
+                layers = split_layers(working_image, tile_size, width, height)
 
                 self._save_derivative_to_field(
-                    self.image_layer_1, base_filename, "layer1", layer1_io.getvalue()
+                    self.image_layer_1, base_filename, "layer1", next(layers).getvalue()
                 )
                 self._save_derivative_to_field(
-                    self.image_layer_2, base_filename, "layer2", layer2_io.getvalue()
+                    self.image_layer_2, base_filename, "layer2", next(layers).getvalue()
                 )
 
                 self.tile_size = tile_size
@@ -107,26 +121,41 @@ class CryptPixModelMixin(models.Model):
                 self.tile_size = None
                 self.image_width = width
                 self.image_height = height
+        finally:
+            working_image.close()
+            del working_image
 
-            # Set/clear distortion metadata
-            self.hue_rotation = hue_rotation if self.use_distortion else None
+        # Set/clear distortion metadata
+        self.hue_rotation = hue_rotation if self.use_distortion else None
 
-            update_fields = [
-                "use_split",
-                "use_distortion",
-                "image_layer_1",
-                "image_layer_2",
-                "tile_size",
-                "image_width",
-                "image_height",
-                "hue_rotation",
-            ]
+        update_fields = [
+            "use_split",
+            "use_distortion",
+            "image_layer_1",
+            "image_layer_2",
+            "tile_size",
+            "image_width",
+            "image_height",
+            "hue_rotation",
+        ]
 
-            # Keep existing behavior: if the concrete model has a thumbnail field, let it be updated too
-            if hasattr(self, "thumbnail") and self.thumbnail:
-                update_fields.append("thumbnail")
+        # Keep existing behavior: if the concrete model has a thumbnail field, let it be updated too
+        if hasattr(self, "thumbnail") and self.thumbnail:
+            update_fields.append("thumbnail")
 
-            super().save(update_fields=update_fields)
+        super().save(update_fields=update_fields)
+        return True
+
+    def save(self, *args, **kwargs):
+        if self.cryptpix_defer:
+            super().save(*args, **kwargs)
+            return
+
+        # Save first to ensure PK exists (upload_to may depend on instance state)
+        if self.pk is None:
+            super().save(*args, **kwargs)
+
+        if self.generate_cryptpix_derivatives():
             return
 
         super().save(*args, **kwargs)
