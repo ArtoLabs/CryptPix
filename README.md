@@ -571,6 +571,8 @@ class MyModel(CryptPixModelMixin, models.Model):
 
 <p>Optionally, configure a private directory or custom storage backend.</p>
 
+<p><strong>Remote storage (since 0.3.0):</strong> source images may live on a storage without local file paths, such as Amazon S3 or DigitalOcean Spaces through <code>django-storages</code>. CryptPix then reads the source through the storage API; on local storage it still reads the file from disk exactly as before.</p>
+
 <h3 id="generating-secure-url">Generating a Secure URL for the Original Image</h3>
 
 <p>In cases where you cannot use the <code>{% cryptpix_image %}</code> template tag (e.g., when passing an image URL to a third-party JavaScript application that does not support the CryptPix HTML snippet), you can use the <code>get_secure_image_url</code> function to generate a short-lived, secure URL for the original image. This approach bypasses the CryptPix distortion layers but still provides protection through a signed, ephemeral URL that prevents scraping.</p>

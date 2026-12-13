@@ -7,6 +7,41 @@ from cryptpix import distort_image
 from cryptpix.core import split_geometry, split_layers
 
 
+def _local_path(field_file):
+    """Filesystem path of ``field_file``, or None when its storage has none.
+
+    Storages without local files (S3, DigitalOcean Spaces, ...) raise
+    NotImplementedError from ``path``; some raise AttributeError.
+    """
+    try:
+        return field_file.path
+    except (NotImplementedError, AttributeError):
+        return None
+
+
+def _storage_can_open(field_file) -> bool:
+    try:
+        return field_file.storage.exists(field_file.name)
+    except Exception:
+        return False
+
+
+def _load_from_storage(field_file, use_distortion: bool):
+    """Open the source image through the storage API.
+
+    Returns ``(working_image, hue_rotation)`` exactly as the local-path code
+    does.  The image is fully decoded before the remote file is closed.
+    """
+    from PIL import Image  # local import to keep import surface small
+
+    with field_file.storage.open(field_file.name, "rb") as fh:
+        with Image.open(fh) as source:
+            source.load()
+            if use_distortion:
+                return distort_image(source)
+            return source.convert("RGBA"), None
+
+
 class CryptPixModelMixin(models.Model):
     cp_dir = "cryptpix/%Y-%m-%d-%H-%M"
 
@@ -60,22 +95,30 @@ class CryptPixModelMixin(models.Model):
         base_field = getattr(self, self.cryptpix_source_field, None)
 
         # Only generate derivatives once (no regeneration/toggle changes supported)
-        if not (base_field and hasattr(base_field, "path") and not self.image_layer_1):
+        if not (base_field and not self.image_layer_1):
+            return False
+
+        local_path = _local_path(base_field)
+        if local_path is None and not _storage_can_open(base_field):
             return False
 
         base_filename = os.path.splitext(os.path.basename(base_field.name))[0]
 
         hue_rotation = None
 
-        # Start from the source image on disk
-        if self.use_distortion:
-            working_image, hue_rotation = distort_image(base_field.path)
-        else:
-            # If we are not distorting, we still need a PIL image object for split/non-split saves.
-            from PIL import Image  # local import to keep import surface small
+        if local_path is not None:
+            # Source image on local disk (FileSystemStorage): unchanged behaviour.
+            if self.use_distortion:
+                working_image, hue_rotation = distort_image(local_path)
+            else:
+                # If we are not distorting, we still need a PIL image object for split/non-split saves.
+                from PIL import Image  # local import to keep import surface small
 
-            with Image.open(base_field.path) as source:
-                working_image = source.convert("RGBA")
+                with Image.open(local_path) as source:
+                    working_image = source.convert("RGBA")
+        else:
+            # Remote storage (S3, DigitalOcean Spaces, ...): read through the storage API.
+            working_image, hue_rotation = _load_from_storage(base_field, self.use_distortion)
 
         try:
             if self.use_split:
